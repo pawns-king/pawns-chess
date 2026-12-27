@@ -1,0 +1,149 @@
+// Muhit o'zgaruvchilari: BOT_TOKEN, APP_URL
+const express = require('express');
+const http = require('http');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const { WebSocketServer } = require('ws');
+const { Chess } = require('chess.js');
+
+const { BOT_TOKEN, APP_URL, PORT = 3000 } = process.env;
+if (!BOT_TOKEN) throw new Error('BOT_TOKEN kiritilmagan');
+const DATA = path.join(__dirname, 'data.json');
+let players = {};
+try { players = JSON.parse(fs.readFileSync(DATA, 'utf8')); } catch (e) {}
+
+function score(u, pts) {
+  const p = players[u.id] || { name: u.name, points: 0, games: 0 };
+  p.name = u.name; p.points += pts; p.games++; players[u.id] = p;
+  fs.writeFileSync(DATA, JSON.stringify(players));
+}
+
+function verify(initData) {
+  try {
+    const q = new URLSearchParams(initData);
+    const hash = q.get('hash'); q.delete('hash');
+    const str = [...q].map(([k, v]) => k + '=' + v).sort().join('\n');
+    const key = crypto.createHmac('sha256', 'WebAppData').update(BOT_TOKEN).digest();
+    if (crypto.createHmac('sha256', key).update(str).digest('hex') !== hash) return null;
+    if (Date.now() / 1000 - q.get('auth_date') > 86400) return null;
+    const u = JSON.parse(q.get('user'));
+    return { id: String(u.id), name: [u.first_name, u.last_name].filter(Boolean).join(' ') };
+  } catch (e) { return null; }
+}
+
+const clients = new Map();
+const games = new Map();
+const send = (ws, m) => ws.readyState === 1 && ws.send(JSON.stringify(m));
+const inGame = (g, id) => g.white.id === id || (g.black && g.black.id === id);
+const active = id => [...games.values()].find(g => g.status !== 'over' && inGame(g, id));
+
+const lobby = () => ({
+  type: 'lobby',
+  table: Object.values(players).sort((a, b) => b.points - a.points),
+  open: [...games.values()].filter(g => g.status === 'open')
+    .map(g => ({ id: g.id, host: g.white.name, hostId: g.white.id, minutes: g.minutes }))
+});
+const broadcast = () => clients.forEach((u, ws) => send(ws, lobby()));
+
+const state = g => ({
+  type: 'game', id: g.id, fen: g.chess.fen(), status: g.status,
+  white: g.white.name, whiteId: g.white.id, black: g.black && g.black.name,
+  left: g.left, result: g.result
+});
+const push = g => clients.forEach((u, ws) => inGame(g, u.id) && send(ws, state(g)));
+
+function tick(g) {
+  const now = Date.now();
+  g.left[g.chess.turn()] = Math.max(0, g.left[g.chess.turn()] - (now - g.last) / 1000);
+  g.last = now;
+}
+function finish(g, winner, reason) {
+  g.status = 'over'; clearInterval(g.timer);
+  g.result = (winner ? (winner === 'w' ? 'Oqlar' : 'Qoralar') + ' yutdi' : 'Durang') + ': ' + reason;
+  score(g.white, winner === 'w' ? 1 : winner ? 0 : 0.5);
+  score(g.black, winner === 'b' ? 1 : winner ? 0 : 0.5);
+  push(g); games.delete(g.id); broadcast();
+}
+const other = c => (c === 'w' ? 'b' : 'w');
+
+const app = express();
+app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
+const server = http.createServer(app);
+
+new WebSocketServer({ server }).on('connection', ws => {
+  ws.on('message', raw => {
+    let m; try { m = JSON.parse(raw); } catch (e) { return; }
+    if (!m) return;
+    if (m.type === 'auth') {
+      const user = verify(m.initData);
+      if (!user) return send(ws, { type: 'error', text: 'Botni Telegram orqali oching.' });
+      clients.set(ws, user);
+      send(ws, { type: 'hello', id: user.id });
+      send(ws, lobby());
+      const g = active(user.id);
+      return g && send(ws, state(g));
+    }
+    const me = clients.get(ws);
+    if (!me) return;
+    if (m.type === 'create') {
+      if (active(me.id)) return send(ws, state(active(me.id)));
+      const minutes = [3, 5, 10].includes(m.minutes) ? m.minutes : 5;
+      const g = { id: crypto.randomUUID(), chess: new Chess(), white: me, black: null, minutes,
+        status: 'open', left: { w: minutes * 60, b: minutes * 60 } };
+      games.set(g.id, g); push(g); return broadcast();
+    }
+    const g = games.get(m.id);
+    if (!g) return;
+    if (m.type === 'join' && g.status === 'open' && !active(me.id)) {
+      g.black = me; g.status = 'playing'; g.last = Date.now();
+      g.timer = setInterval(() => {
+        tick(g);
+        if (g.left[g.chess.turn()] <= 0) finish(g, other(g.chess.turn()), 'vaqt tugadi');
+        else push(g);
+      }, 1000);
+      push(g); return broadcast();
+    }
+    if (!inGame(g, me.id)) return;
+    const color = g.white.id === me.id ? 'w' : 'b';
+    if (m.type === 'cancel' && g.status === 'open') { games.delete(g.id); return broadcast(); }
+    if (g.status !== 'playing') return;
+    if (m.type === 'resign') return finish(g, other(color), 'taslim');
+    if (m.type === 'move' && g.chess.turn() === color) {
+      tick(g);
+      if (g.left[color] <= 0) return finish(g, other(color), 'vaqt tugadi');
+      if (!g.chess.move({ from: m.from, to: m.to, promotion: 'q' })) return;
+      if (g.chess.in_checkmate()) return finish(g, color, 'mot');
+      if (g.chess.in_draw() || g.chess.in_stalemate() || g.chess.in_threefold_repetition())
+        return finish(g, null, 'qoida bo\u2018yicha');
+      push(g);
+    }
+  });
+  ws.on('close', () => clients.delete(ws));
+});
+
+async function tg(method, body) {
+  const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+  });
+  return r.json();
+}
+async function poll() {
+  let offset = 0;
+  for (;;) {
+    try {
+      const r = await tg('getUpdates', { offset, timeout: 30 });
+      if (!r.ok) await new Promise(f => setTimeout(f, 3000));
+      for (const u of r.result || []) {
+        offset = u.update_id + 1;
+        if (u.message?.text?.startsWith('/start') && u.message.chat.type === 'private') {
+          await tg('sendMessage', {
+            chat_id: u.message.chat.id, text: '\u265F Pawn\u2019s King Shaxmat',
+            reply_markup: { inline_keyboard: [[{ text: 'O\u2018ynash', web_app: { url: APP_URL } }]] }
+          });
+        }
+      }
+    } catch (e) { await new Promise(f => setTimeout(f, 3000)); }
+  }
+}
+server.listen(PORT, () => { console.log('Server ishga tushdi'); poll(); });
